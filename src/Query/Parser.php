@@ -80,6 +80,8 @@ final class Parser
         'date_diff' => Functions\DateDiffFunction::class,
         'bit_and'   => Functions\BitAndFunction::class,
         'bit_or'    => Functions\BitOrFunction::class,
+        'sin'       => Functions\SinFunction::class,
+        'cos'       => Functions\CosFunction::class,
 
         // Aggregate functions
         'min'       => Functions\MinFunction::class,
@@ -674,6 +676,11 @@ final class Parser
                     'The partial field selection of class ' . $class->name . ' must contain the identifier.',
                     $deferredItem['token'],
                 );
+            }
+
+            if ($class->isVersioned && ! in_array($class->versionField, $expr->partialFieldSet, true)) {
+                // Updating a versioned entity requires the version that was loaded.
+                $expr->partialFieldSet[] = $class->versionField;
             }
         }
     }
@@ -3417,6 +3424,8 @@ final class Parser
      *      "LOCATE" "(" StringPrimary "," StringPrimary ["," SimpleArithmeticExpression]")" |
      *      "ABS" "(" SimpleArithmeticExpression ")" |
      *      "SQRT" "(" SimpleArithmeticExpression ")" |
+     *      "SIN" "(" SimpleArithmeticExpression ")" |
+     *      "COS" "(" SimpleArithmeticExpression ")" |
      *      "MOD" "(" SimpleArithmeticExpression "," SimpleArithmeticExpression ")" |
      *      "SIZE" "(" CollectionValuedPathExpression ")" |
      *      "DATE_DIFF" "(" ArithmeticPrimary "," ArithmeticPrimary ")" |

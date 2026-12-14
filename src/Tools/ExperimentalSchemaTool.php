@@ -19,6 +19,7 @@ use Doctrine\DBAL\Schema\Index;
 use Doctrine\DBAL\Schema\Index\IndexedColumn;
 use Doctrine\DBAL\Schema\Index\IndexType;
 use Doctrine\DBAL\Schema\IndexEditor;
+use Doctrine\DBAL\Schema\Name\UnqualifiedName;
 use Doctrine\DBAL\Schema\PrimaryKeyConstraint;
 use Doctrine\DBAL\Schema\Schema;
 use Doctrine\DBAL\Schema\SchemaConfig;
@@ -50,6 +51,7 @@ use function array_diff_key;
 use function array_filter;
 use function array_flip;
 use function array_intersect_key;
+use function array_map;
 use function assert;
 use function count;
 use function current;
@@ -166,7 +168,7 @@ final class ExperimentalSchemaTool
      *
      * @throws NotSupported
      */
-    public function getSchemaFromMetadata(array $classes): Schema
+    public function getSchemaFromMetadata(array $classes, SchemaOperation|null $operation): Schema
     {
         // Reminder for processed classes, used for hierarchies
         $processedClasses     = [];
@@ -282,8 +284,8 @@ final class ExperimentalSchemaTool
                             // TODO: This seems rather hackish, can we optimize it?
                             // New API: modify column using table editor (creates new table object)
                             // This is safe because we'll add the table to schema later after all modifications
-                            $table->modifyColumnByUnquotedName(
-                                $columnName,
+                            $table->modifyColumn(
+                                NameParser::parseUnqualifiedName($columnName),
                                 static function (ColumnEditor $column): void {
                                     $column->setAutoincrement(false);
                                 },
@@ -406,7 +408,7 @@ final class ExperimentalSchemaTool
             }
 
             if (isset($class->table['options'])) {
-                $table = $table->setOptions($class->table['options']);
+                $table = $table->setOptions($class->table['options'] + $metadataSchemaConfig->getDefaultTableOptions());
             }
 
             $table = $table->create();
@@ -491,7 +493,7 @@ final class ExperimentalSchemaTool
 
         $schema = $schemaEditor->create();
 
-        $schemaEventArgs = new GenerateSchemaEventArgs($this->em, $schema);
+        $schemaEventArgs = new GenerateSchemaEventArgs($this->em, $schema, $operation);
         $eventManager->dispatchEvent(
             ToolEvents::postGenerateSchema,
             $schemaEventArgs,
@@ -499,6 +501,75 @@ final class ExperimentalSchemaTool
 
         // Always retrieve the schema (listener may have mutated it)
         return $schemaEventArgs->getSchema();
+    }
+
+    /**
+     * Gets SQL to drop the tables in the given schema.
+     *
+     * Assets that do not exist in the deployed schema are omitted, so no statement is generated for them.
+     *
+     * @return list<string>
+     */
+    public function getDropSchemaSQL(Schema $schema): array
+    {
+        $deployedSchema = $this->schemaManager->introspectSchema();
+        $schemaEditor   = $schema->edit();
+
+        $remainingTables = [];
+        foreach ($schema->getTables() as $table) {
+            $tableName = $table->getObjectName()->toString();
+
+            if (! $deployedSchema->hasTable($tableName)) {
+                $schemaEditor->dropTable(NameParser::parseOptionallyQualifiedName($tableName));
+                continue;
+            }
+
+            $remainingTables[] = $table;
+        }
+
+        if ($this->platform->supportsSequences()) {
+            $remainingSequenceNames = [];
+            foreach ($schema->getSequences() as $sequence) {
+                $sequenceName = $sequence->getObjectName()->toString();
+
+                if (! $deployedSchema->hasSequence($sequenceName)) {
+                    $schemaEditor->dropSequence(NameParser::parseOptionallyQualifiedName($sequenceName));
+                    continue;
+                }
+
+                $remainingSequenceNames[$sequenceName] = true;
+            }
+
+            foreach ($remainingTables as $table) {
+                $primaryKey = $table->getPrimaryKeyConstraint();
+
+                if ($primaryKey === null) {
+                    continue;
+                }
+
+                $columns = array_map(
+                    static fn (UnqualifiedName $columnName): string => $columnName->toString(),
+                    $primaryKey->getColumnNames(),
+                );
+
+                if (count($columns) !== 1) {
+                    continue;
+                }
+
+                $checkSequence = $table->getObjectName()->toString() . '_' . $columns[0] . '_seq';
+
+                if ($deployedSchema->hasSequence($checkSequence) && ! isset($remainingSequenceNames[$checkSequence])) {
+                    $schemaEditor->addSequence(
+                        Sequence::editor()
+                            ->setName(NameParser::parseOptionallyQualifiedName($checkSequence))
+                            ->create(),
+                    );
+                    $remainingSequenceNames[$checkSequence] = true;
+                }
+            }
+        }
+
+        return $schemaEditor->create()->toDropSql($this->platform);
     }
 
     /**
@@ -599,8 +670,10 @@ final class ExperimentalSchemaTool
         if (isset($options['default']) && interface_exists(DefaultExpression::class)) {
             if (
                 in_array($mapping->type, [
+                    // @phpstan-ignore classConstant.deprecated (the ORM still supports the mutable datetime type)
                     Types::DATETIME_MUTABLE,
                     Types::DATETIME_IMMUTABLE,
+                    // @phpstan-ignore classConstant.deprecated (the ORM still supports the mutable datetimetz type)
                     Types::DATETIMETZ_MUTABLE,
                     Types::DATETIMETZ_IMMUTABLE,
                 ], true)
@@ -620,6 +693,7 @@ final class ExperimentalSchemaTool
             }
 
             if (
+                // @phpstan-ignore classConstant.deprecated (the ORM still supports the mutable time type)
                 in_array($mapping->type, [Types::TIME_MUTABLE, Types::TIME_IMMUTABLE], true)
                 && $options['default'] === $this->platform->getCurrentTimeSQL()
             ) {
@@ -637,6 +711,7 @@ final class ExperimentalSchemaTool
             }
 
             if (
+                // @phpstan-ignore classConstant.deprecated (the ORM still supports the mutable date type)
                 in_array($mapping->type, [Types::DATE_MUTABLE, Types::DATE_IMMUTABLE], true)
                 && $options['default'] === $this->platform->getCurrentDateSQL()
             ) {
@@ -688,10 +763,10 @@ final class ExperimentalSchemaTool
     {
         $indexEditor = Index::editor();
 
-        foreach ($this->getIndexColumns($class, $indexData) as $columnName) {
+        foreach ($this->getIndexColumns($class, $indexData) as $position => $columnName) {
             $indexEditor->addColumn(new IndexedColumn(
                 NameParser::parseUnqualifiedName($columnName),
-                null,
+                $indexData['options']['lengths'][$position] ?? null,
             ));
         }
 

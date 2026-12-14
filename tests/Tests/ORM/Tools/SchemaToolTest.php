@@ -5,9 +5,14 @@ declare(strict_types=1);
 namespace Doctrine\Tests\ORM\Tools;
 
 use Doctrine\Common\Collections\Collection;
+use Doctrine\Common\EventManager;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\MySQLPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
+use Doctrine\DBAL\Schema\AbstractSchemaManager;
+use Doctrine\DBAL\Schema\Comparator;
 use Doctrine\DBAL\Schema\ForeignKeyConstraint\ReferentialAction;
 use Doctrine\DBAL\Schema\ForeignKeyConstraintEditor;
 use Doctrine\DBAL\Schema\Index as DbalIndex;
@@ -19,6 +24,8 @@ use Doctrine\DBAL\Schema\Name\UnquotedIdentifierFolding;
 use Doctrine\DBAL\Schema\PrimaryKeyConstraint;
 use Doctrine\DBAL\Schema\PrimaryKeyConstraintEditor;
 use Doctrine\DBAL\Schema\Schema;
+use Doctrine\DBAL\Schema\SchemaConfig;
+use Doctrine\DBAL\Schema\Sequence;
 use Doctrine\DBAL\Schema\Table as DbalTable;
 use Doctrine\DBAL\Schema\TableEditor;
 use Doctrine\DBAL\Types\EnumType;
@@ -30,6 +37,7 @@ use Doctrine\ORM\Mapping\Column;
 use Doctrine\ORM\Mapping\DiscriminatorColumn;
 use Doctrine\ORM\Mapping\DiscriminatorMap;
 use Doctrine\ORM\Mapping\Entity;
+use Doctrine\ORM\Mapping\GeneratedValue;
 use Doctrine\ORM\Mapping\Id;
 use Doctrine\ORM\Mapping\Index;
 use Doctrine\ORM\Mapping\InheritanceType;
@@ -38,11 +46,13 @@ use Doctrine\ORM\Mapping\ManyToOne;
 use Doctrine\ORM\Mapping\MappingException;
 use Doctrine\ORM\Mapping\OneToMany;
 use Doctrine\ORM\Mapping\OneToOne;
+use Doctrine\ORM\Mapping\SequenceGenerator;
 use Doctrine\ORM\Mapping\Table;
 use Doctrine\ORM\Mapping\UnderscoreNamingStrategy;
 use Doctrine\ORM\Mapping\UniqueConstraint;
 use Doctrine\ORM\Tools\Event\GenerateSchemaEventArgs;
 use Doctrine\ORM\Tools\Event\GenerateSchemaTableEventArgs;
+use Doctrine\ORM\Tools\SchemaOperation;
 use Doctrine\ORM\Tools\SchemaTool;
 use Doctrine\ORM\Tools\ToolEvents;
 use Doctrine\Persistence\Mapping\Driver\StaticPHPDriver;
@@ -70,6 +80,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\IgnoreDeprecations;
 use PHPUnit\Framework\Attributes\RequiresMethod;
+use RuntimeException;
 
 use function array_map;
 use function class_exists;
@@ -83,6 +94,180 @@ use function strtolower;
 class SchemaToolTest extends OrmTestCase
 {
     use VerifyDeprecations;
+
+    #[DataProvider('provideSchemaOperations')]
+    public function testListenersReceiveTheSchemaOperation(string $method, SchemaOperation|null $operation): void
+    {
+        $em       = $this->createTestEntityManagerWithStubbedSchemaManager();
+        $listener = new class {
+            public array $operations = [];
+
+            public function postGenerateSchema(GenerateSchemaEventArgs $event): void
+            {
+                $this->operations[] = $event->getOperation();
+            }
+        };
+        $em->getEventManager()->addEventListener([ToolEvents::postGenerateSchema], $listener);
+        $tool = new class ($em) extends SchemaTool {
+            public bool $overriddenMethodCalled = false;
+
+            public function getSchemaFromMetadata(array $classes): Schema
+            {
+                $this->overriddenMethodCalled = true;
+
+                parent::getSchemaFromMetadata($classes);
+
+                return parent::getSchemaFromMetadata($classes);
+            }
+        };
+
+        $tool->$method([]);
+
+        self::assertTrue($tool->overriddenMethodCalled);
+        self::assertSame([$operation, $operation], $listener->operations);
+    }
+
+    public static function provideSchemaOperations(): iterable
+    {
+        yield ['getSchemaFromMetadata', null];
+        yield ['getCreateSchemaSql', SchemaOperation::Create];
+        yield ['getDropSchemaSQL', SchemaOperation::Drop];
+        yield ['getUpdateSchemaSql', SchemaOperation::Update];
+    }
+
+    public function testNestedSchemaGenerationDoesNotReuseTheOuterOperation(): void
+    {
+        $em       = $this->createTestEntityManagerWithStubbedSchemaManager();
+        $tool     = new SchemaTool($em);
+        $listener = new class ($tool) {
+            public array $operations = [];
+            private bool $nested     = false;
+
+            public function __construct(private readonly SchemaTool $tool)
+            {
+            }
+
+            public function postGenerateSchema(GenerateSchemaEventArgs $event): void
+            {
+                $this->operations[] = $event->getOperation();
+                if (! $this->nested) {
+                    $this->nested = true;
+                    $this->tool->getCreateSchemaSql([]);
+                    $this->tool->getSchemaFromMetadata([]);
+                }
+            }
+        };
+        $em->getEventManager()->addEventListener([ToolEvents::postGenerateSchema], $listener);
+
+        $tool->getDropSchemaSQL([]);
+
+        self::assertSame([SchemaOperation::Drop, SchemaOperation::Create, null], $listener->operations);
+    }
+
+    public function testFailedSchemaGenerationDoesNotKeepTheOperation(): void
+    {
+        $em       = $this->createTestEntityManagerWithStubbedSchemaManager();
+        $listener = new class {
+            public array $operations = [];
+
+            public function postGenerateSchema(GenerateSchemaEventArgs $event): void
+            {
+                $this->operations[] = $event->getOperation();
+            }
+        };
+        $em->getEventManager()->addEventListener([ToolEvents::postGenerateSchema], $listener);
+        $tool = new class ($em) extends SchemaTool {
+            public bool $fail = true;
+
+            public function getSchemaFromMetadata(array $classes): Schema
+            {
+                if ($this->fail) {
+                    throw new RuntimeException('Schema generation failed.');
+                }
+
+                return parent::getSchemaFromMetadata($classes);
+            }
+        };
+
+        try {
+            $tool->getCreateSchemaSql([]);
+            self::fail('Schema generation should fail.');
+        } catch (RuntimeException $e) {
+            self::assertSame('Schema generation failed.', $e->getMessage());
+        }
+
+        $tool->fail = false;
+        $tool->getSchemaFromMetadata([]);
+
+        self::assertSame([null], $listener->operations);
+        self::assertNull((new GenerateSchemaEventArgs($em, new Schema()))->getOperation());
+    }
+
+    public function testRetryingSchemaGenerationKeepsTheOperation(): void
+    {
+        $em       = $this->createTestEntityManagerWithStubbedSchemaManager();
+        $listener = new class {
+            public array $operations = [];
+            private bool $fail       = true;
+
+            public function postGenerateSchema(GenerateSchemaEventArgs $event): void
+            {
+                $this->operations[] = $event->getOperation();
+                if ($this->fail) {
+                    $this->fail = false;
+
+                    throw new RuntimeException('Schema generation failed.');
+                }
+            }
+        };
+        $em->getEventManager()->addEventListener([ToolEvents::postGenerateSchema], $listener);
+        $tool = new class ($em) extends SchemaTool {
+            public function getSchemaFromMetadata(array $classes): Schema
+            {
+                try {
+                    return parent::getSchemaFromMetadata($classes);
+                } catch (RuntimeException) {
+                    return parent::getSchemaFromMetadata($classes);
+                }
+            }
+        };
+
+        $tool->getCreateSchemaSql([]);
+        $tool->getSchemaFromMetadata([]);
+
+        self::assertSame([SchemaOperation::Create, SchemaOperation::Create, null], $listener->operations);
+    }
+
+    public function testNestedOperationBeforeTheParentSchemaGenerationRestoresTheOuterOperation(): void
+    {
+        $em       = $this->createTestEntityManagerWithStubbedSchemaManager();
+        $listener = new class {
+            public array $operations = [];
+
+            public function postGenerateSchema(GenerateSchemaEventArgs $event): void
+            {
+                $this->operations[] = $event->getOperation();
+            }
+        };
+        $em->getEventManager()->addEventListener([ToolEvents::postGenerateSchema], $listener);
+        $tool = new class ($em) extends SchemaTool {
+            private bool $nested = false;
+
+            public function getSchemaFromMetadata(array $classes): Schema
+            {
+                if (! $this->nested) {
+                    $this->nested = true;
+                    $this->getCreateSchemaSql([]);
+                }
+
+                return parent::getSchemaFromMetadata($classes);
+            }
+        };
+
+        $tool->getDropSchemaSQL([]);
+
+        self::assertSame([SchemaOperation::Create, SchemaOperation::Drop], $listener->operations);
+    }
 
     public function testAddUniqueIndexForUniqueFieldAttribute(): void
     {
@@ -718,6 +903,62 @@ class SchemaToolTest extends OrmTestCase
         self::assertSame(['field', 'anotherField'], self::getIndexedColumns($tableIndex));
     }
 
+    #[RequiresMethod(Schema::class, 'edit')]
+    #[IgnoreDeprecations]
+    public function testMappedTableOptionsDoNotDiscardConnectionDefaults(): void
+    {
+        $platform     = new MySQLPlatform();
+        $schemaConfig = new SchemaConfig();
+        $schemaConfig->setDefaultTableOptions([
+            'charset'   => 'utf8mb4',
+            'collation' => 'utf8mb4_unicode_ci',
+            'engine'    => 'InnoDB',
+        ]);
+
+        $schemaManager = $this->createStub(AbstractSchemaManager::class);
+        $schemaManager->method('createSchemaConfig')->willReturn($schemaConfig);
+
+        $connection = $this->createConnectionStub($platform);
+        $connection->method('createSchemaManager')->willReturn($schemaManager);
+
+        $em = $this->createTestEntityManagerWithConnection($connection);
+        $em->getConfiguration()->setUseSchemaEditorApi(true);
+
+        $schema = (new SchemaTool($em))->getSchemaFromMetadata([
+            $em->getClassMetadata(SchemaToolTableOptionsEntity::class),
+        ]);
+        $table  = $schema->getTable('schema_tool_table_options');
+
+        self::assertSame('utf8mb4', $table->getOption('charset'));
+        self::assertSame('utf8mb4_unicode_ci', $table->getOption('collation'));
+        self::assertSame('InnoDB', $table->getOption('engine'));
+        self::assertSame('mapped comment', $table->getOption('comment'));
+
+        $sql = $platform->getCreateTableSQL($table);
+        self::assertStringContainsString('DEFAULT CHARACTER SET utf8mb4', $sql[0]);
+        self::assertStringContainsString('COLLATE `utf8mb4_unicode_ci`', $sql[0]);
+        self::assertStringContainsString('ENGINE = InnoDB', $sql[0]);
+        self::assertStringContainsString("COMMENT = 'mapped comment'", $sql[0]);
+    }
+
+    #[RequiresMethod(Schema::class, 'edit')]
+    public function testJoinedInheritanceWithQuotedId(): void
+    {
+        $em = $this->getTestEntityManager();
+        $em->getConfiguration()->setUseSchemaEditorApi(true);
+
+        $schema = (new SchemaTool($em))->getSchemaFromMetadata([
+            $em->getClassMetadata(QuotedJoinedRoot::class),
+            $em->getClassMetadata(QuotedJoinedChild::class),
+        ]);
+
+        $table  = $schema->getTable('quoted_joined_child');
+        $column = $table->getColumn('id');
+
+        self::assertTrue($column->getObjectName()->getIdentifier()->isQuoted());
+        self::assertFalse($column->getAutoincrement());
+    }
+
     #[DataProvider('platformsProvider')]
     public function testQuotedIdentifiersOnPlatform(AbstractPlatform $platform): void
     {
@@ -962,6 +1203,24 @@ class SchemaToolTest extends OrmTestCase
     }
 
     #[RequiresMethod(Schema::class, 'edit')]
+    public function testIndexLengthsArePreserved(): void
+    {
+        $em = $this->getTestEntityManager();
+
+        if (! $em->getConfiguration()->getUseSchemaEditorApi()) {
+            self::markTestSkipped('Requires the schema editor API.');
+        }
+
+        $schema = (new SchemaTool($em))->getSchemaFromMetadata([
+            $em->getClassMetadata(GH12807IndexLengths::class),
+        ]);
+        $table  = $schema->getTable('gh12807_index_lengths');
+
+        self::assertSame([768], self::getIndexedColumnLengths($table->getIndex('idx_path')));
+        self::assertSame([10, 20], self::getIndexedColumnLengths($table->getIndex('idx_pair')));
+    }
+
+    #[RequiresMethod(Schema::class, 'edit')]
     public function testConflictingIndexTypeFlagsThrow(): void
     {
         if (! $this->getTestEntityManager()->getConfiguration()->getUseSchemaEditorApi()) {
@@ -1057,6 +1316,71 @@ class SchemaToolTest extends OrmTestCase
         new SchemaTool($em);
     }
 
+    /** @return iterable<string, array{bool}> */
+    public static function provideSchemaEditorApiUsage(): iterable
+    {
+        yield 'schema editor' => [true];
+        yield 'legacy schema API' => [false];
+    }
+
+    #[IgnoreDeprecations]
+    #[DataProvider('provideSchemaEditorApiUsage')]
+    public function testGetDropSchemaSql(bool $useSchemaEditorApi): void
+    {
+        if ($useSchemaEditorApi && ! method_exists(Schema::class, 'edit')) {
+            self::markTestSkipped('Requires the schema editor API.');
+        }
+
+        $platform       = new PostgreSQLPlatform();
+        $deployedSchema = new Schema(
+            [new DbalTable('DropSchemaWithoutSequence')],
+            [new Sequence('DropSchemaWithoutSequence_id_seq')],
+        );
+
+        $schemaManager = $this->createStub(AbstractSchemaManager::class);
+        $schemaManager->method('createSchemaConfig')->willReturn(new SchemaConfig());
+        $schemaManager->method('introspectSchema')->willReturn($deployedSchema);
+
+        $connection = $this->createConnectionStub($platform);
+        $connection->method('createSchemaManager')->willReturn($schemaManager);
+
+        if (method_exists($connection, 'getEventManager')) {
+            $connection->method('getEventManager')->willReturn(new EventManager());
+        }
+
+        $em = $this->createTestEntityManagerWithConnection($connection);
+        $em->getConfiguration()->setUseSchemaEditorApi($useSchemaEditorApi);
+
+        $sql = (new SchemaTool($em))->getDropSchemaSQL([
+            $em->getClassMetadata(DropSchemaWithSequence::class),
+            $em->getClassMetadata(DropSchemaWithoutSequence::class),
+        ]);
+
+        self::assertSame([
+            $platform->getDropSequenceSQL('DropSchemaWithoutSequence_id_seq'),
+            $platform->getDropTableSQL('DropSchemaWithoutSequence'),
+        ], $sql);
+    }
+
+    private function createTestEntityManagerWithStubbedSchemaManager(): EntityManagerInterface
+    {
+        $platform = new SQLitePlatform();
+
+        $schemaManager = $this->createStub(AbstractSchemaManager::class);
+        $schemaManager->method('createSchemaConfig')->willReturn(new SchemaConfig());
+        $schemaManager->method('introspectSchema')->willReturn(new Schema());
+        $schemaManager->method('createComparator')->willReturn(new Comparator($platform));
+
+        $connection = $this->createConnectionStub($platform);
+        $connection->method('createSchemaManager')->willReturn($schemaManager);
+
+        if (method_exists($connection, 'getEventManager')) {
+            $connection->method('getEventManager')->willReturn(new EventManager());
+        }
+
+        return $this->createTestEntityManagerWithConnection($connection);
+    }
+
     private function getSchemaTableForEntity(string $className): DbalTable
     {
         $em         = $this->getTestEntityManager();
@@ -1099,6 +1423,15 @@ class SchemaToolTest extends OrmTestCase
             self::assertSame($foreignColumns, $foreignKey->getForeignColumns());
             self::assertSame($onDelete, $foreignKey->onDelete());
         }
+    }
+
+    /** @return list<int|null> */
+    private static function getIndexedColumnLengths(DbalIndex $index): array
+    {
+        return array_map(
+            static fn (IndexedColumn $column): int|null => $column->getLength(),
+            $index->getIndexedColumns(),
+        );
     }
 
     /** @return string[] */
@@ -1781,6 +2114,33 @@ class QuotedEntity
 }
 
 #[Entity]
+#[Table(name: 'schema_tool_table_options', options: ['comment' => 'mapped comment'])]
+class SchemaToolTableOptionsEntity
+{
+    #[Id]
+    #[Column(type: 'integer')]
+    public int $id;
+}
+
+#[Entity]
+#[Table(name: 'quoted_joined_root')]
+#[InheritanceType('JOINED')]
+#[DiscriminatorColumn(name: 'dtype', type: 'string')]
+#[DiscriminatorMap(['child' => QuotedJoinedChild::class])]
+abstract class QuotedJoinedRoot
+{
+    #[Id]
+    #[Column(name: '`id`', type: 'integer')]
+    public int $id;
+}
+
+#[Entity]
+#[Table(name: 'quoted_joined_child')]
+class QuotedJoinedChild extends QuotedJoinedRoot
+{
+}
+
+#[Entity]
 #[Table(name: 'fulltext_spatial_flag_index')]
 #[Index(name: 'bad_idx', columns: ['title'], flags: ['fulltext', 'spatial'])]
 class FulltextSpatialFlagIndex
@@ -1799,5 +2159,43 @@ class UniqueScalarIdEntity
 {
     #[Id]
     #[Column(unique: true)]
+    public int $id = 0;
+}
+
+#[Entity]
+#[Table(name: 'gh12807_index_lengths')]
+#[Index(name: 'idx_path', columns: ['path'], options: ['lengths' => [768]])]
+#[Index(name: 'idx_pair', columns: ['first', 'second'], options: ['lengths' => [10, 20]])]
+class GH12807IndexLengths
+{
+    #[Id]
+    #[Column]
+    public int $id = 0;
+
+    #[Column(length: 1000)]
+    public string $path = '';
+
+    #[Column(length: 255)]
+    public string $first = '';
+
+    #[Column(length: 255)]
+    public string $second = '';
+}
+
+#[Entity]
+class DropSchemaWithSequence
+{
+    #[Id]
+    #[GeneratedValue(strategy: 'SEQUENCE')]
+    #[SequenceGenerator(sequenceName: 'drop_schema_with_sequence_id_seq', allocationSize: 1, initialValue: 1)]
+    #[Column(type: 'integer')]
+    public int $id = 0;
+}
+
+#[Entity]
+class DropSchemaWithoutSequence
+{
+    #[Id]
+    #[Column(type: 'integer')]
     public int $id = 0;
 }
